@@ -41,6 +41,7 @@ a{color:inherit}
 .btn.wa{background:#25d366;border-color:#25d366;color:#0b2914}
 .btn.ghost{background:transparent}
 .btn.danger{color:#c62f2f}
+.btn:disabled{opacity:.6;cursor:progress}
 .btn[aria-disabled=true]{opacity:.45;pointer-events:none}
 :focus-visible{outline:3px solid var(--acc);outline-offset:2px}
 input,select,textarea{width:100%;min-height:44px;font:16px Inter,sans-serif;color:var(--ink);background:var(--field);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
@@ -354,28 +355,46 @@ function askOk(text,ok,fn){
 function preview(d,num_,vno,at,title){
   lastDoc={d,num_,vno,at};
   openDlg(`<div class="dl"><div class="ph"><h2>${esc(title)}</h2><button class="btn" data-act="close">Zavřít</button></div>${docHTML(d,num_,vno,at)}
-    <div class="row">${canShareFiles()?'<button class="btn acc" data-act="pshare">Sdílet PDF</button>':''}<button class="btn" data-act="pfile">Stáhnout PDF</button></div></div>`,1);
+    <div class="row">${canShareFiles()?'<button class="btn acc" data-act="pshare" data-pdf="Sdílet PDF">Sdílet PDF</button>':''}<button class="btn" data-act="pfile" data-pdf="${SAVE_L}">${SAVE_L}</button></div></div>`,1);
+  warmPdf();
 }
 /* PDF */
 const canShareFiles=()=>{try{return!!(navigator.canShare&&navigator.canShare({files:[new File(['x'],'x.pdf',{type:'application/pdf'})]}))}catch(e){return false}};
 let pdfLib=null;
 function loadPdf(){return pdfLib||(pdfLib=new Promise((ok,no)=>{const s=document.createElement('script');s.src='https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js';s.onload=()=>window.html2pdf?ok(window.html2pdf):no();s.onerror=()=>{pdfLib=null;s.remove();no()};document.head.append(s)}))}
-async function getPdf(){
+const IOS=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+const SAVE_L=IOS?'Uložit PDF (do Souborů)':'Stáhnout PDF';
+function getPdf(){
   const{d,num_,vno,at}=lastDoc,key=JSON.stringify([d,num_,vno,at,S.settings.updated]);
-  if(pdfC&&pdfC.key===key)return pdfC;
-  toast('Připravuji PDF…');
-  const lib=await loadPdf();
-  const blob=await lib().set({margin:[10,10,12,10],image:{type:'jpeg',quality:.95},html2canvas:{scale:2,backgroundColor:'#ffffff',scrollX:0,scrollY:0,windowWidth:document.documentElement.clientWidth},jsPDF:{unit:'mm',format:'a4',orientation:'portrait'},pagebreak:{mode:['css','legacy'],avoid:['tr','.dt','.dh']}}).from(`<div class="pdf">${docHTML(d,num_,vno,at)}</div>`).outputPdf('blob');
-  return pdfC={key,blob,name:`Nabidka-${num_}${vno?'-v'+vno:''}.pdf`.replace(/[^\w.-]+/g,'_')};
+  if(pdfC&&pdfC.key===key)return pdfC.p;
+  const html=`<div class="pdf">${docHTML(d,num_,vno,at)}</div>`;
+  const p=(async()=>{
+    const lib=await loadPdf();
+    /* výška dokumentu → měřítko, aby plátno nepřesáhlo limit telefonů (iPhone ~16 Mpx) */
+    const m=Object.assign(document.createElement('div'),{innerHTML:html});m.style.cssText='position:absolute;left:-9999px;top:0;width:718px';document.body.append(m);const h=m.offsetHeight;m.remove();
+    const scale=Math.max(1,Math.min(2,Math.sqrt(14e6/(718*Math.max(h,1)))));
+    const blob=await lib().set({margin:[10,10,12,10],image:{type:'jpeg',quality:.92},html2canvas:{scale,backgroundColor:'#ffffff',scrollX:0,scrollY:0,windowWidth:document.documentElement.clientWidth},jsPDF:{unit:'mm',format:'a4',orientation:'portrait'},pagebreak:{mode:['css','legacy'],avoid:['tr','.dt','.dh']}}).from(html).outputPdf('blob');
+    if(!blob||blob.size<1000)throw new Error('empty');
+    return{blob:new Blob([blob],{type:'application/pdf'}),name:`Nabidka-${num_}${vno?'-v'+vno:''}.pdf`.replace(/[^\w.-]+/g,'_')};
+  })();
+  pdfC={key,p};p.catch(()=>{if(pdfC&&pdfC.p===p)pdfC=null});
+  return p;
+}
+/* PDF se připraví hned při otevření okna, aby klepnutí na Sdílet šlo rovnou do telefonu */
+function warmPdf(){
+  const doc=lastDoc,btns=()=>document.querySelectorAll('[data-pdf]');
+  btns().forEach(b=>{b.disabled=true;b.textContent='Připravuji PDF…'});
+  getPdf().then(()=>{if(lastDoc===doc)btns().forEach(b=>{b.disabled=false;b.textContent=b.dataset.pdf})})
+    .catch(()=>{if(lastDoc===doc)btns().forEach(b=>{b.disabled=false;b.textContent=b.dataset.pdf+' (zkusit znovu)'})});
 }
 function dlBlob(blob,name){const u=URL.createObjectURL(blob),a=Object.assign(document.createElement('a'),{href:u,download:name});document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000)}
 async function pdfAct(mode){
   if(!lastDoc)return false;
-  let p;try{p=await getPdf()}catch(e){toast('PDF se nepodařilo vytvořit – zkontrolujte připojení k internetu');return false}
-  if(mode==='share'&&canShareFiles()){
-    const file=new File([p.blob],p.name,{type:'application/pdf'});
-    try{await navigator.share({files:[file],title:'Cenová nabídka '+lastDoc.num_});return true}
-    catch(e){if(e.name==='AbortError')return false;if(e.name==='NotAllowedError'){toast('PDF je připravené – klepněte ještě jednou');return false}}
+  let p;try{p=await getPdf()}catch(e){toast('PDF se nepodařilo vytvořit – zkontrolujte připojení k internetu');warmPdf();return false}
+  /* iPhone neumí spolehlivě stahovat – i „Uložit“ jde přes sdílení (Uložit do Souborů) */
+  if((mode==='share'||IOS)&&canShareFiles()){
+    try{await navigator.share({files:[new File([p.blob],p.name,{type:'application/pdf'})]});return true}
+    catch(e){if(e.name==='AbortError')return false;toast('Sdílení se nepovedlo – zkuste to ještě jednou');return false}
   }
   dlBlob(p.blob,p.name);toast('PDF uloženo do Stažených souborů');return true;
 }
@@ -387,17 +406,17 @@ function openSend(){
     ${isNew?'':`<p class="hint">Od verze ${vno} se nic nezměnilo – odešlete ji znovu (nová verze nevznikne).</p>`}
     <label>Poznámka k verzi<textarea id="vnote" rows="2" placeholder="${vno>1?'Např. upraveno po prohlídce – přidán obklad WC':'Např. první návrh po prohlídce'}">${isNew?'':esc(l.note)}</textarea></label>
     <label class="chk"><input type="checkbox" id="vinc"${vno>1?' checked':''}> Uvést poznámku ve zprávě klientovi</label>
-    <div class="send">${canShareFiles()?'<button class="btn acc" data-act="s-pdf">Poslat PDF (WhatsApp, e-mail…)</button>':''}
+    <div class="send">${canShareFiles()?'<button class="btn acc" data-act="s-pdf" data-pdf="Poslat PDF (WhatsApp, e-mail…)">Poslat PDF (WhatsApp, e-mail…)</button>':''}
       <a id="s-wa" class="btn wa" target="_blank" rel="noopener">WhatsApp – text</a>
       <a id="s-gm" class="btn" target="_blank" rel="noopener">Gmail – text</a>
       <a id="s-mail" class="btn">E-mail – text</a>
       <button class="btn" data-act="s-copy">Kopírovat text</button>
-      <button class="btn" data-act="s-dl">Stáhnout PDF</button>
+      <button class="btn" data-act="s-dl" data-pdf="${SAVE_L}">${SAVE_L}</button>
       <button class="btn ghost" data-act="s-save">Jen uložit verzi</button></div>
     ${canShareFiles()?'<p class="hint"><b>Poslat PDF</b> otevře sdílení v telefonu – vyberte WhatsApp nebo e-mail a klienta. Volbou „text“ pošlete nabídku přímo do zprávy.</p>':''}
     <p class="hint" id="s-to"></p>
     <details><summary>Text zprávy</summary><pre id="s-txt"></pre></details></div>`);
-  updSend();
+  updSend();warmPdf();
 }
 function updSend(){
   const q=Q();if(!sendSt||!$('#vnote'))return;
